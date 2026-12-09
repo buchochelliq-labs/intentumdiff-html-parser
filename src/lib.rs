@@ -322,6 +322,34 @@ export!(HtmlParser);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn compliance_process(source: &str) -> String {
+        HtmlParser::process(source.to_string(), "html".to_string(), String::new())
+    }
+
+    fn compliance_detect(filename: &str, content: &str) -> String {
+        HtmlParser::detect_language(filename.to_string(), content.to_string())
+    }
+
+    intentumdiff_plugin_sdk::plugin_compliance_tests! {
+        process: compliance_process,
+        detect_fn: compliance_detect,
+        detect_cases: [
+            ("example.html", "", "html"),
+            ("example.htm", "", "html"),
+            ("example.xhtml", "", "html"),
+            ("INDEX.HTML", "", "html"),
+            ("notes.unrecognised-extension", "", ""),
+        ],
+        grammar_id: "html",
+        language_ids: ["html"],
+        samples: [
+            &HtmlParser::example("html".to_string()).old,
+            &HtmlParser::example("html".to_string()).new,
+        ],
+        exported_grammar_id: HtmlParser::grammar_id,
+        exported_language_ids: HtmlParser::language_ids,
+    }
     use crate::exports::intentdiff::plugin::parser::Guest;
     use intentumdiff_plugin_sdk::testing as t;
 
