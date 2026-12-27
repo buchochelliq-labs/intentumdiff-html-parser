@@ -207,6 +207,89 @@ fn attribute_name_of(node: &CstNode) -> Option<String> {
     None
 }
 
+/// The SVG tag names that have capitals. HTML ignores the case of a tag name in the source, and
+/// gives these names their capitals back (HTML Standard, "The rules for parsing tokens in foreign
+/// content").
+const SVG_TAG_NAMES: &[&str] = &[
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion",
+    "animateTransform", "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer",
+    "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+    "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR",
+    "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset",
+    "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence",
+    "foreignObject", "glyphRef", "linearGradient", "radialGradient", "textPath",
+];
+
+/// A tag name as HTML names the element, whatever its case in the source.
+fn canonical_tag_name(name: &str) -> String {
+    SVG_TAG_NAMES
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_ascii_lowercase(), |known| known.to_string())
+}
+
+/// The children of a node, with each `ERROR` node replaced by what it holds.
+///
+/// The grammar puts the rest of the document in an `ERROR` node when, for example, a `<script>`
+/// or `<style>` has no end tag. The strict conversion drops that node with all its content, so an
+/// edit there would be lost. The unclosed `<script>` or `<style>` becomes the element that a
+/// browser makes of it: it ends where the `ERROR` node ends.
+fn children_without_errors(children: &[CstNode]) -> Vec<CstNode> {
+    let mut result = Vec::with_capacity(children.len());
+    for child in children {
+        if child.node_type != "ERROR" || child.is_leaf() {
+            result.push(child.clone());
+            continue;
+        }
+        let mut content = children_without_errors(&child.children);
+        // A tag that never ends, as after an unclosed quote, leaves its attributes loose.
+        for attributes in content.chunk_by_mut(|a, b| a.node_type == b.node_type) {
+            if attributes[0].node_type == "attribute" {
+                attributes.sort_by_cached_key(attribute_key);
+            }
+        }
+        let raw = content.iter().position(|node| {
+            node.node_type == "start_tag"
+                && tag_name_of(node).is_some_and(|name| {
+                    name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style")
+                })
+        });
+        if let Some(raw) = raw {
+            let inner = content.split_off(raw);
+            let name = tag_name_of(&inner[0]).unwrap_or_default().to_ascii_lowercase();
+            let mut element = child.clone();
+            element.node_type = format!("{name}_element");
+            element.named = true;
+            element.start_line = inner[0].start_line;
+            element.start_col = inner[0].start_col;
+            element.children = inner;
+            content.push(element);
+        }
+        result.append(&mut content);
+    }
+    result
+}
+
+/// Put the attributes of a tag in name order, after its other children. Of two attributes with
+/// one name the first counts, so they keep their order.
+fn sort_attributes(tag: &mut CstNode) {
+    let (mut attributes, others): (Vec<CstNode>, Vec<CstNode>) =
+        tag.children.drain(..).partition(|child| child.node_type == "attribute");
+    attributes.sort_by_cached_key(attribute_key);
+    tag.children = others;
+    tag.children.append(&mut attributes);
+}
+
+/// The name of an attribute as HTML compares it.
+fn attribute_key(attribute: &CstNode) -> String {
+    attribute_name_of(attribute)
+        .unwrap_or_else(|| {
+            let source = attribute.text_or_empty();
+            source.split('=').next().unwrap_or(source).trim().to_string()
+        })
+        .to_ascii_lowercase()
+}
+
 /// Normalize the CST so that semantically-equivalent HTML forms produce
 /// identical structural hashes.
 ///
@@ -215,13 +298,25 @@ fn attribute_name_of(node: &CstNode) -> Option<String> {
 /// - Boolean attributes: `disabled="disabled"`, `disabled=""`, and `disabled`
 ///   all collapse to just the attribute name, stripping value children or
 ///   normalising leaf text.
+/// - Tag names have the case that HTML gives them, because it ignores their case in the source.
+/// - The attributes of a tag are in name order, because their order has no meaning.
+/// - The nodes that the grammar put in an `ERROR` node belong to its parent, see
+///   [`children_without_errors`].
 fn normalize_cst(node: &CstNode) -> CstNode {
     let mut normalized = node.clone();
 
-    normalized.children = normalized.children.iter().map(normalize_cst).collect();
+    normalized.children = children_without_errors(&normalized.children)
+        .iter()
+        .map(normalize_cst)
+        .collect();
 
     match normalized.node_type.as_str() {
+        "tag_name" | "erroneous_end_tag_name" => {
+            normalized.text = normalized.text.map(|name| canonical_tag_name(&name));
+        }
+        "start_tag" => sort_attributes(&mut normalized),
         "self_closing_tag" => {
+            sort_attributes(&mut normalized);
             if let Some(tag) = tag_name_of(&normalized) {
                 if VOID_ELEMENTS.contains(&tag.as_str()) {
                     normalized.node_type = "start_tag".to_string();
@@ -458,6 +553,62 @@ mod tests {
         );
         assert_eq!(h1, h2, "disabled='disabled' must equal disabled");
         assert_eq!(h1, h3, "disabled='disabled' must equal disabled=''");
+    }
+
+    fn tree(source: &str) -> serde_json::Value {
+        serde_json::from_str(&process_impl(source)).unwrap()
+    }
+
+    #[test]
+    fn tag_name_case_and_attribute_order_do_not_change_the_hash() {
+        for (a, b) in [
+            ("<p>a</p>\n", "<P>a</P>\n"),
+            ("<p>a<b>x</b></p>\n", "<p>a<B>x</b></p>\n"),
+            ("<a><p></a></p>\n", "<A><P></A></p>\n"),
+            (r#"<b a="1" c="2">x</b>"#, r#"<b c="2" a="1">x</b>"#),
+            (r#"<input a=1 disabled C="2"/>"#, r#"<input C="2" disabled a=1>"#),
+            // The quote is never closed, so the tag has no end.
+            (r#"<img b="1" a="2" c="><p>x</p>"#, r#"<img a="2" b="1" c="><p>x</p>"#),
+        ] {
+            assert_eq!(tree(a)["structural_hash"], tree(b)["structural_hash"], "{a:?} and {b:?}");
+        }
+        // SVG names keep the capitals that readers know.
+        for source in ["<svg><linearGradient></linearGradient></svg>", "<SVG><LINEARGRADIENT></LINEARGRADIENT></SVG>"] {
+            assert_eq!(tree(source)["children"][0]["children"][1]["label"], "linearGradient");
+        }
+        // The first of two attributes with one name counts.
+        assert_ne!(
+            tree(r#"<b a="1" a="2">x</b>"#)["structural_hash"],
+            tree(r#"<b a="2" a="1">x</b>"#)["structural_hash"]
+        );
+        // The position is still that of the attribute in the source.
+        let tag = &tree(r#"<b c="2" a="1">x</b>"#)["children"][0]["children"][0];
+        assert_eq!(tag["children"][0]["position"]["start_col"], 9, "{tag}");
+    }
+
+    #[test]
+    fn an_unclosed_script_or_style_is_an_element() {
+        for (source, element, parent, end) in [
+            ("<p>a</p>\n<script src=\"a.js\">\n", "script_element", 1, (2, 0)),
+            ("<STYLE media=\"a\">x", "style_element", 0, (0, 18)),
+        ] {
+            let tree = tree(source);
+            let node = &tree["children"][parent];
+            assert_eq!(node["node_type"], element, "{tree}");
+            assert_eq!(node["children"][0]["children"][0]["node_type"], "attribute", "{tree}");
+            let position = &node["position"];
+            assert_eq!(position["start_col"], 0, "{tree}");
+            assert_eq!((position["end_line"].as_u64(), position["end_col"].as_u64()), (Some(end.0), Some(end.1)));
+        }
+    }
+
+    #[test]
+    fn what_the_grammar_could_not_place_is_kept() {
+        let hash = |source: &str| tree(source)["structural_hash"].clone();
+        assert_ne!(hash("<div id=\"a\"><style>x\n"), hash("<div id=\"b\"><style>x\n"));
+        let tree = tree("<div id=\"a\"><style>x\n");
+        assert_eq!(tree["children"][0]["node_type"], "start_tag", "{tree}");
+        assert_eq!(tree["children"][0]["label"], "div", "{tree}");
     }
 
     #[test]
