@@ -207,6 +207,27 @@ fn attribute_name_of(node: &CstNode) -> Option<String> {
     None
 }
 
+/// The SVG tag names that have capitals. HTML ignores the case of a tag name in the source, and
+/// gives these names their capitals back (HTML Standard, "The rules for parsing tokens in foreign
+/// content").
+const SVG_TAG_NAMES: &[&str] = &[
+    "altGlyph", "altGlyphDef", "altGlyphItem", "animateColor", "animateMotion",
+    "animateTransform", "clipPath", "feBlend", "feColorMatrix", "feComponentTransfer",
+    "feComposite", "feConvolveMatrix", "feDiffuseLighting", "feDisplacementMap",
+    "feDistantLight", "feDropShadow", "feFlood", "feFuncA", "feFuncB", "feFuncG", "feFuncR",
+    "feGaussianBlur", "feImage", "feMerge", "feMergeNode", "feMorphology", "feOffset",
+    "fePointLight", "feSpecularLighting", "feSpotLight", "feTile", "feTurbulence",
+    "foreignObject", "glyphRef", "linearGradient", "radialGradient", "textPath",
+];
+
+/// A tag name as HTML names the element, whatever its case in the source.
+fn canonical_tag_name(name: &str) -> String {
+    SVG_TAG_NAMES
+        .iter()
+        .find(|known| known.eq_ignore_ascii_case(name))
+        .map_or_else(|| name.to_ascii_lowercase(), |known| known.to_string())
+}
+
 /// The children of a node, with each `ERROR` node replaced by what it holds.
 ///
 /// The grammar puts the rest of the document in an `ERROR` node when, for example, a `<script>`
@@ -277,7 +298,7 @@ fn attribute_key(attribute: &CstNode) -> String {
 /// - Boolean attributes: `disabled="disabled"`, `disabled=""`, and `disabled`
 ///   all collapse to just the attribute name, stripping value children or
 ///   normalising leaf text.
-/// - Tag names are lower case, because HTML ignores their case.
+/// - Tag names have the case that HTML gives them, because it ignores their case in the source.
 /// - The attributes of a tag are in name order, because their order has no meaning.
 /// - The nodes that the grammar put in an `ERROR` node belong to its parent, see
 ///   [`children_without_errors`].
@@ -291,7 +312,7 @@ fn normalize_cst(node: &CstNode) -> CstNode {
 
     match normalized.node_type.as_str() {
         "tag_name" | "erroneous_end_tag_name" => {
-            normalized.text = normalized.text.map(|name| name.to_ascii_lowercase());
+            normalized.text = normalized.text.map(|name| canonical_tag_name(&name));
         }
         "start_tag" => sort_attributes(&mut normalized),
         "self_closing_tag" => {
@@ -550,6 +571,10 @@ mod tests {
             (r#"<img b="1" a="2" c="><p>x</p>"#, r#"<img a="2" b="1" c="><p>x</p>"#),
         ] {
             assert_eq!(tree(a)["structural_hash"], tree(b)["structural_hash"], "{a:?} and {b:?}");
+        }
+        // SVG names keep the capitals that readers know.
+        for source in ["<svg><linearGradient></linearGradient></svg>", "<SVG><LINEARGRADIENT></LINEARGRADIENT></SVG>"] {
+            assert_eq!(tree(source)["children"][0]["children"][1]["label"], "linearGradient");
         }
         // The first of two attributes with one name counts.
         assert_ne!(
