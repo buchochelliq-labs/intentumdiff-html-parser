@@ -270,6 +270,29 @@ fn children_without_errors(children: &[CstNode]) -> Vec<CstNode> {
     result
 }
 
+/// The children of a node, with what the grammar put inside an element without content moved
+/// behind it. The grammar ends a `<br>` only at the next tag, so in `<br>text<b>` the text was in
+/// the `br`, and in `<br/>text<b>` it was not.
+fn children_after_void_elements(children: Vec<CstNode>) -> Vec<CstNode> {
+    let mut result = Vec::with_capacity(children.len());
+    for mut child in children {
+        let is_void = child.node_type == "element"
+            && child.children.first().is_some_and(|tag| {
+                tag.node_type == "start_tag"
+                    && tag_name_of(tag).is_some_and(|name| VOID_ELEMENTS.contains(&name.to_ascii_lowercase().as_str()))
+            });
+        if !is_void {
+            result.push(child);
+            continue;
+        }
+        let content = child.children.split_off(1);
+        (child.end_line, child.end_col) = (child.children[0].end_line, child.children[0].end_col);
+        result.push(child);
+        result.extend(children_after_void_elements(content));
+    }
+    result
+}
+
 /// Put the attributes of a tag in name order, after its other children. Of two attributes with
 /// one name the first counts, so they keep their order.
 fn sort_attributes(tag: &mut CstNode) {
@@ -305,7 +328,7 @@ fn attribute_key(attribute: &CstNode) -> String {
 fn normalize_cst(node: &CstNode) -> CstNode {
     let mut normalized = node.clone();
 
-    normalized.children = children_without_errors(&normalized.children)
+    normalized.children = children_after_void_elements(children_without_errors(&normalized.children))
         .iter()
         .map(normalize_cst)
         .collect();
@@ -505,6 +528,34 @@ mod tests {
     fn process_impl_whitespace_returns_valid_json() {
         let out = process_impl("   \n  ");
         t::assert_valid_json(&out, "process(whitespace)");
+    }
+
+    /// The grammar puts the text after a `<br>` into it.
+    #[test]
+    fn content_after_a_void_element_is_not_inside_it() {
+        fn outline(node: &SemanticNode) -> String {
+            let children: Vec<String> = node.children.iter().map(outline).collect();
+            let at = &node.position;
+            format!("{} {}:{}-{}:{} [{}]", node.label, at.start_line, at.start_col, at.end_line, at.end_col, children.join(", "))
+        }
+        let read = |source: &str| {
+            let root = normalize_cst(&parse_source(source).unwrap());
+            let tree = convert(&root, "0", &mut std::collections::HashMap::new()).unwrap();
+            (outline(&tree), tree.structural_hash)
+        };
+        let (tree, _) = read("<div>a<br>b<IMG>c</div>\n");
+        assert_eq!(
+            tree,
+            "document 0:0-1:0 [div 0:0-0:23 [div 0:0-0:5 [], br 0:6-0:10 [br 0:6-0:10 []], img 0:11-0:16 [img 0:11-0:16 []]]]"
+        );
+        for (bare, closed) in [
+            ("<div>a<br>b</div>\n", "<div>a<br/>b</div>\n"),
+            ("<p>a<br>b <i>c</i> d<br>\ne</p>\n", "<p>a<br />b <i>c</i> d<br/>\ne</p>\n"),
+            ("<br>\na\n", "<br/>\na\n"),
+        ] {
+            assert_eq!(read(bare).1, read(closed).1, "{bare}");
+        }
+        assert_ne!(read("<div>a<br>b</div>").1, read("<div>ab<br></div>").1);
     }
 
     #[test]
